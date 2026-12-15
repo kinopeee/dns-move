@@ -1,0 +1,27 @@
+; Fictional zone for documentation and tests. Addresses use RFC 5737 ranges.
+; 24 values in 21 record sets, including the apex NS and four retired CNAMEs.
+$ORIGIN example.com.
+@ 86400 IN NS ns1.source.example.
+@ 86400 IN NS ns2.source.example.
+@ 14400 IN A 192.0.2.10
+@ 86400 IN MX 10 mx10.mail.example.net.
+@ 86400 IN MX 20 mx20.mail.example.net.
+@ 86400 IN MX 30 mx30.mail.example.net.
+@ 14400 IN TXT "v=spf1 include:_spf.example.net ~all"
+www 14400 IN CNAME web-lb.example.net.
+mail 86400 IN A 192.0.2.10
+ftp 86400 IN A 192.0.2.10
+ssh 86400 IN A 192.0.2.10
+autoconfig 14400 IN A 192.0.2.10
+autodiscover 14400 IN A 192.0.2.10
+app1 14400 IN A 198.51.100.11
+app2 3600 IN A 198.51.100.12
+app3 86400 IN A 198.51.100.13
+_mailverify 600 IN TXT "Example-Verification-Token+AbC123="
+_0123456789abcdef 86400 IN CNAME _fedcba9876543210.validation.example.net.
+default._domainkey 14400 IN CNAME default.dkim.example.net.
+_dmarc 86400 IN TXT "v=DMARC1; p=none; aspf=r; adkim=r;"
+old-campaign 86400 IN CNAME old-campaign-lb.example.net.
+old-demo 600 IN CNAME old-demo-lb.example.net.
+old-shop 600 IN CNAME old-shop-lb.example.net.
+old-trial 86400 IN CNAME old-trial-lb.example.net.

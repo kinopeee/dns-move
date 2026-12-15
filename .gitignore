@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# OS
+.DS_Store
+
+# 実ゾーンのデータ・計画・検証結果（公開しない）
+/cases/
+/output/
+/source.csv
+/validation-output/
+/*.log
+/*.patch
+
+# 認証情報
+.env
+.env.*

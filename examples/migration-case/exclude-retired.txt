@@ -1,0 +1,5 @@
+# Fictional retired names. Used only when explicitly passed via --exclude-file.
+old-campaign.example.com.
+old-demo.example.com.
+old-shop.example.com.
+old-trial.example.com.
