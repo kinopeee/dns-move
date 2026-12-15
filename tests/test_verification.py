@@ -485,19 +485,77 @@ def test_malformed_response_identity_is_incomplete(monkeypatch, mode):
     assert "does not match the query" in report["results"][0]["details"]
 
 
-def test_parent_side_delegation_referral_is_not_false_pass(monkeypatch):
-    expected = record(name="child.example.test.", rdtype="NS", values=("ns.child.example.test.",))
-
+def referral_transport(monkeypatch, *authority, flags=0, rcode=dns.rcode.NOERROR, answers=()):
     def udp(query, address, **kwargs):
-        response = reply(query, aa=False)
-        response.authority.append(
-            rrset(name="child.example.test.", rdtype="NS", values=("ns.child.example.test.",))
-        )
+        response = reply(query, *answers, aa=False, rcode=rcode)
+        response.flags |= flags
+        response.authority.extend(authority)
         return response
 
     monkeypatch.setattr("dns_move.verification.dns.query.udp", udp)
-    report = verify_records([expected], ["198.51.100.53"])
 
+
+CHILD = "child.example.test."
+CHILD_NS = ("ns1.example.net.", "ns2.example.net.")
+
+
+def child_ns(name=CHILD, values=CHILD_NS, ttl=300):
+    return rrset(name=name, rdtype="NS", values=values, ttl=ttl)
+
+
+def test_child_ns_matches_the_parent_side_delegation_referral(monkeypatch):
+    referral_transport(monkeypatch, child_ns(name="CHILD.example.test.", values=CHILD_NS[::-1]))
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], strict_ttl=True)
+
+    row = report["results"][0]
+    assert report["status"] == "PASS"
+    assert row["observed"] == list(CHILD_NS)
+    assert row["delegation_referral"] is True and row["authoritative"] is False
+    assert "Delegation referral" in row["details"]
+
+
+@pytest.mark.parametrize("values", [CHILD_NS[:1], (*CHILD_NS, "ns3.example.net."), ("old1.example.net.", "old2.example.net.")])
+def test_child_ns_referral_with_different_values_fails(monkeypatch, values):
+    referral_transport(monkeypatch, child_ns(values=values))
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    assert report["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("strict,status", [(False, "PASS"), (True, "FAIL")])
+def test_child_ns_referral_ttl_follows_strict_ttl(monkeypatch, strict, status):
+    referral_transport(monkeypatch, child_ns(ttl=600))
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], strict_ttl=strict)
+    assert report["status"] == status
+
+
+@pytest.mark.parametrize(
+    "authority,options",
+    [
+        (child_ns(name="example.test."), {}),
+        (child_ns(name="test."), {}),
+        (child_ns(), {"rcode": dns.rcode.SERVFAIL}),
+        (child_ns(), {"answers": (child_ns(),)}),
+    ],
+    ids=["other-owner", "upward", "servfail", "non-authoritative-answer"],
+)
+def test_other_non_authoritative_ns_responses_stay_incomplete(monkeypatch, authority, options):
+    referral_transport(monkeypatch, authority, **options)
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    assert report["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("values", [CHILD_NS, ("old1.example.net.",)])
+def test_referral_from_a_server_offering_recursion_is_incomplete_and_explained(monkeypatch, values):
+    referral_transport(monkeypatch, child_ns(values=values), flags=dns.flags.RA)
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    assert report["status"] == "INCOMPLETE"
+    assert "offers recursion (RA flag)" in report["results"][0]["details"]
+
+
+@pytest.mark.parametrize("rdtype,value", [("A", "192.0.2.10"), ("TXT", '"text"')])
+def test_referral_never_establishes_a_match_for_other_types(monkeypatch, rdtype, value):
+    referral_transport(monkeypatch, child_ns())
+    report = verify_records([record(name=CHILD, rdtype=rdtype, values=(value,))], ["198.51.100.53"])
     assert report["status"] == "INCOMPLETE"
     assert "delegation referral" in report["results"][0]["details"]
 
