@@ -93,6 +93,23 @@ URL転送などDNSレコード以外の機能は移行しません。DNSSECを�
 
 AWSの通常の認証チェーンまたは既存プロファイルを使います。CLI引数や計画JSONへアクセスキーを書く仕組みはありません。AWS SSO等は、普段使うAWS CLIで認証しておきます。
 
+### コマンドごとの変更有無と必要なIAM権限
+
+`--dry-run` オプションはありません。代わりに段階ごとにコマンドが分かれていて、Route 53のレコードを書き換えるのは `apply` だけです。
+
+| コマンド | 通信先 | 変更 | 必要なIAMアクション |
+| --- | --- | --- | --- |
+| `init-siteground` / `inspect` / `plan` | なし | なし | 不要 |
+| `verify` | DNSサーバー | なし（照会のみ） | 不要 |
+| `prepare --zone-id` | AWS | なし（移行先を読み取り、計画と比較） | `route53:GetHostedZone`、`route53:ListResourceRecordSets` |
+| `prepare --create-zone` | AWS | **ホストゾーンを作成（有料）** | 上記に加えて `route53:CreateHostedZone`、`route53:ListHostedZonesByName` |
+| `apply` | AWS | **レコードを作成・更新** | `route53:GetHostedZone`、`route53:ListResourceRecordSets`、`route53:ChangeResourceRecordSets` |
+| `status` | AWS | なし | `route53:GetChange` |
+
+`apply` は確認プロンプトを出さずに書き込みます。事前に `prepare --zone-id` の結果を確認してください。
+
+最小権限のポリシー例、認証、ネームサーバー切替の要点、エラー時の対応は [docs/AWS.md](docs/AWS.md) にまとめています。
+
 ### 1. 全件確認後の計画
 
 ```bash
@@ -204,6 +221,7 @@ BIND読込はdnspythonが入力を黙って統合・省略しないよう、パ�
 - お名前.com 各レコードの意味: https://help.onamae.com/answer/7883
 - お名前.com ネームサーバー別の設定方法: https://help.onamae.com/answer/14353
 - AWS DNS移行: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/migrate-dns-domain-in-use.html
+- AWS Route 53のIAMアクション: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53.html
 - AWS ChangeResourceRecordSets: https://docs.aws.amazon.com/Route53/latest/APIReference/API_ChangeResourceRecordSets.html
 - AWS制限: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/DNSLimitations.html
 - AWSドメイン名表記: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/DomainNameFormat.html
