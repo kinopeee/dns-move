@@ -13,7 +13,10 @@ import dns.resolver
 import dns.rrset
 import pytest
 
+from dns_move import aws
+from dns_move.cli import main
 from dns_move.model import RecordSet, canonical_value
+from dns_move.planning import make_plan
 from dns_move.verification import verify_records
 
 
@@ -485,8 +488,17 @@ def test_malformed_response_identity_is_incomplete(monkeypatch, mode):
     assert "does not match the query" in report["results"][0]["details"]
 
 
-def referral_transport(monkeypatch, *authority, flags=0, rcode=dns.rcode.NOERROR, answers=()):
+def parent_soa(name="example.test."):
+    return rrset(name=name, rdtype="SOA", values=("ns.example.test. hostmaster.example.test. 1 2 3 4 5",))
+
+
+def referral_transport(monkeypatch, *authority, flags=0, rcode=dns.rcode.NOERROR, answers=(), soa=None):
     def udp(query, address, **kwargs):
+        if query.question[0].rdtype == dns.rdatatype.SOA:
+            assert query.question[0].name.to_text() == "example.test."
+            assert not query.flags & dns.flags.RD
+            assert address == "198.51.100.53"
+            return soa(query) if soa else reply(query, parent_soa())
         response = reply(query, *answers, aa=False, rcode=rcode)
         response.flags |= flags
         response.authority.extend(authority)
@@ -503,9 +515,76 @@ def child_ns(name=CHILD, values=CHILD_NS, ttl=300):
     return rrset(name=name, rdtype="NS", values=values, ttl=ttl)
 
 
+def test_cli_checks_plan_zone_for_nested_delegation(monkeypatch, tmp_path):
+    name = "child.branch.example.test."
+    expected = record(name=name, rdtype="NS", values=CHILD_NS)
+    plan = make_plan([expected], "example.test.")
+    source = tmp_path / "plan.json"
+    plan.update(phase="plan", allow_update=False, source_inventory_confirmed=True)
+    source.write_text(json.dumps(aws.seal(plan)))
+    output = tmp_path / "report.json"
+    referral_transport(monkeypatch, child_ns(name=name), soa=lambda q: reply(q, truncated=True))
+
+    def tcp(query, address, **kwargs):
+        assert address == "198.51.100.53"
+        assert query.question[0].name.to_text() == "example.test."
+        assert query.question[0].rdtype == dns.rdatatype.SOA
+        assert not query.flags & dns.flags.RD
+        return reply(query, parent_soa())
+
+    monkeypatch.setattr("dns_move.verification.dns.query.tcp", tcp)
+    assert main(["verify", "--plan", str(source), "--server", "198.51.100.53", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["status"] == "PASS"
+    assert report["results"][0]["transport"] == "udp"
+
+
+def test_referral_requires_explicit_parent_zone(monkeypatch):
+    referral_transport(monkeypatch, child_ns())
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    assert report["status"] == "INCOMPLETE"
+
+
+def test_soa_in_authority_disqualifies_referral(monkeypatch):
+    def unexpected_query(query):
+        pytest.fail("NODATA must be rejected before the parent SOA lookup")
+
+    referral_transport(monkeypatch, child_ns(), parent_soa(), soa=unexpected_query)
+    expected = record(name=CHILD, rdtype="NS", values=CHILD_NS)
+    report = verify_records([expected], ["198.51.100.53"], zone="example.test.")
+    assert report["status"] == "INCOMPLETE"
+    assert report["results"][0]["observed"] is None
+
+
+@pytest.mark.parametrize("soa", [
+    lambda q: reply(q, parent_soa(), aa=False),
+    lambda q: reply(q, parent_soa("test.")),
+    lambda q: reply(q),
+    lambda q: reply(q, parent_soa(), rcode=dns.rcode.SERVFAIL),
+], ids=["cached", "other-zone", "empty", "servfail"])
+def test_referral_requires_authoritative_parent_soa(monkeypatch, soa):
+    referral_transport(monkeypatch, child_ns(), soa=soa)
+    expected = record(name=CHILD, rdtype="NS", values=CHILD_NS)
+    report = verify_records([expected], ["198.51.100.53"], zone="example.test.")
+    assert report["status"] == "INCOMPLETE"
+    assert "SOA" in report["results"][0]["details"]
+
+
+def test_parent_soa_timeout_is_incomplete(monkeypatch):
+    def timeout(query):
+        raise dns.exception.Timeout()
+
+    referral_transport(monkeypatch, child_ns(), soa=timeout)
+    expected = record(name=CHILD, rdtype="NS", values=CHILD_NS)
+    report = verify_records([expected], ["198.51.100.53"], zone="example.test.")
+    assert report["status"] == "INCOMPLETE"
+    assert "SOA" in report["results"][0]["details"]
+    assert "Timeout" in report["results"][0]["details"]
+
+
 def test_child_ns_matches_the_parent_side_delegation_referral(monkeypatch):
     referral_transport(monkeypatch, child_ns(name="CHILD.example.test.", values=CHILD_NS[::-1]))
-    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], strict_ttl=True)
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], zone="example.test.", strict_ttl=True)
 
     row = report["results"][0]
     assert report["status"] == "PASS"
@@ -517,14 +596,14 @@ def test_child_ns_matches_the_parent_side_delegation_referral(monkeypatch):
 @pytest.mark.parametrize("values", [CHILD_NS[:1], (*CHILD_NS, "ns3.example.net."), ("old1.example.net.", "old2.example.net.")])
 def test_child_ns_referral_with_different_values_fails(monkeypatch, values):
     referral_transport(monkeypatch, child_ns(values=values))
-    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], zone="example.test.")
     assert report["status"] == "FAIL"
 
 
 @pytest.mark.parametrize("strict,status", [(False, "PASS"), (True, "FAIL")])
 def test_child_ns_referral_ttl_follows_strict_ttl(monkeypatch, strict, status):
     referral_transport(monkeypatch, child_ns(ttl=600))
-    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], strict_ttl=strict)
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], zone="example.test.", strict_ttl=strict)
     assert report["status"] == status
 
 
@@ -540,14 +619,14 @@ def test_child_ns_referral_ttl_follows_strict_ttl(monkeypatch, strict, status):
 )
 def test_other_non_authoritative_ns_responses_stay_incomplete(monkeypatch, authority, options):
     referral_transport(monkeypatch, authority, **options)
-    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], zone="example.test.")
     assert report["status"] == "INCOMPLETE"
 
 
 @pytest.mark.parametrize("values", [CHILD_NS, ("old1.example.net.",)])
 def test_referral_from_a_server_offering_recursion_is_incomplete_and_explained(monkeypatch, values):
     referral_transport(monkeypatch, child_ns(values=values), flags=dns.flags.RA)
-    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"], zone="example.test.")
     assert report["status"] == "INCOMPLETE"
     assert "offers recursion (RA flag)" in report["results"][0]["details"]
 

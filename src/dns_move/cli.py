@@ -196,7 +196,8 @@ def run(args) -> int:
             if not servers:
                 raise ValueError("Specify --server or --target")
             result = verify_records([RecordSet.from_dict(r) for r in plan["desired"]],
-                                    list(dict.fromkeys(servers)), args.timeout, args.strict_ttl)
+                                    list(dict.fromkeys(servers)), args.timeout, args.strict_ttl,
+                                    zone=plan["domain"])
             result["domain"] = plan["domain"]
             result["source_inventory_confirmed"] = plan.get("source_inventory_confirmed", False)
         output.write(result)
