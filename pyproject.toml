@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dns-move"
 version = "0.1.0"
-description = "Plan, prepare and verify a SiteGround DNS migration to Amazon Route 53"
+description = "Plan, prepare and verify a SiteGround or Onamae.com DNS migration to Amazon Route 53"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["dnspython==2.9.2", "boto3>=1.35,<2"]

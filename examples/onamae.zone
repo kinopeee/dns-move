@@ -1,0 +1,22 @@
+; Fictional records in the layout of Onamae.com's published zone-import example
+; (https://help.onamae.com/answer/14993). This is not an actual Onamae.com export.
+$ORIGIN example.com.
+$TTL 86400
+example.com. 86400 IN SOA 01.dnsv.jp. hostmaster.dnsv.jp. 86400 3600 900 604800 300
+example.com. 86400 IN NS 01.dnsv.jp.
+example.com. 86400 IN NS 02.dnsv.jp.
+example.com. 86400 IN NS 03.dnsv.jp.
+example.com. 86400 IN NS 04.dnsv.jp.
+
+example.com. 3600 IN A 192.0.2.10
+example.com. 3600 IN AAAA 2001:db8::10
+www.example.com. 3600 IN CNAME example.com.
+*.dev.example.com. 3600 IN A 192.0.2.30
+mail.example.com. 3600 IN A 192.0.2.20
+example.com. 3600 IN MX 10 mail.example.com.
+example.com. 3600 IN TXT "v=spf1 include:_spf.example.net ~all"
+_dmarc.example.com. 3600 IN TXT "v=DMARC1; p=none;"
+_sip._tcp.example.com. 3600 IN SRV 10 5 5060 sip.example.net.
+example.com. 3600 IN CAA 0 issue "letsencrypt.org"
+sub.example.com. 86400 IN NS ns1.example.net.
+sub.example.com. 86400 IN NS ns2.example.net.

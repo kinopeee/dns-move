@@ -179,7 +179,7 @@ def apply(api, prepared: dict, *, confirm_domain: str,
     if normalize_domain(confirm_domain) != domain:
         raise ValueError("--confirm-domain must match the prepared domain")
     if not prepared.get("source_inventory_confirmed"):
-        raise ValueError("Source inventory not confirmed. Compare the complete SiteGround "
+        raise ValueError("Source inventory not confirmed. Compare the complete source DNS "
                          "inventory and regenerate plan with --inventory-confirmed")
     target = zone_details(api, prepared["target"]["hosted_zone_id"], domain)
     if target != prepared["target"]:

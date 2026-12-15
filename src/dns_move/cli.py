@@ -67,7 +67,8 @@ def read_json(path: str) -> dict:
 def add_source(parser):
     parser.add_argument("--domain", required=True, help="Zone apex, for example example.com")
     parser.add_argument("--input", required=True, help="BIND zone file or structured CSV")
-    parser.add_argument("--format", choices=["auto", "bind", "csv"], default="auto")
+    parser.add_argument("--format", choices=["auto", "bind", "csv", "onamae"], default="auto",
+                        help="onamae: Onamae.com zone export (detected by auto from its SOA)")
 
 
 def add_outputs(parser):
@@ -83,7 +84,7 @@ class DnsMoveArgumentParser(argparse.ArgumentParser):
 
 
 def parser() -> argparse.ArgumentParser:
-    root = DnsMoveArgumentParser(prog="dns-move", description="SiteGround → Route 53: plan, prepare, apply and verify")
+    root = DnsMoveArgumentParser(prog="dns-move", description="SiteGround / Onamae.com → Route 53: plan, prepare, apply and verify")
     root.add_argument("--version", action="version", version=__version__)
     sub = root.add_subparsers(dest="command", required=True)
     p = sub.add_parser("init-siteground", help="Create a structured CSV template for the DNS Zone Editor")

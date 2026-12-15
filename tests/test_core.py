@@ -224,10 +224,86 @@ def test_csv_preserves_explicit_names_mx_priority_and_txt_quotes(tmp_path):
 
 
 def test_csv_relative_names_follow_bind_rules_without_fqdn_guessing(tmp_path):
-    path = csv_file(tmp_path, [["www.example.com", "CNAME", "300", "target.example.net"]])
+    path = csv_file(tmp_path, [["www.sub", "CNAME", "300", "target.example.net"]])
     value = load_records(path, DOMAIN)[0]
-    assert value.name == "www.example.com.example.com."
+    assert value.name == "www.sub.example.com."
     assert value.values == ("target.example.net.example.com.",)
+
+
+@pytest.mark.parametrize(
+    ("name", "rdtype", "value"),
+    [
+        ("www.example.com", "A", "192.0.2.1"),
+        ("WWW.Example.COM", "A", "192.0.2.1"),
+        ("example.com", "A", "192.0.2.1"),
+        ("www", "CNAME", "web.example.com"),
+        ("@", "MX", "10 mail.example.com"),
+        ("_sip._tcp", "SRV", "10 5 5060 sip.example.com"),
+        ("child", "NS", "ns.example.com"),
+    ],
+)
+@pytest.mark.parametrize("format", ["bind", "csv"])
+def test_dotless_name_ending_with_the_zone_is_refused(tmp_path, name, rdtype, value, format):
+    if format == "bind":
+        path = bind_file(tmp_path, f"{name} 300 IN {rdtype} {value}\n")
+    else:
+        path = csv_file(tmp_path, [[name, rdtype, "300", value]])
+    with pytest.raises(ValueError, match="no trailing dot"):
+        load_records(path, DOMAIN)
+
+
+def test_dotless_zone_name_is_refused_under_a_nested_origin_and_as_origin(tmp_path):
+    for text in ("$ORIGIN sub.example.com.\nwww.example.com 300 IN A 192.0.2.1\n",
+                 "$ORIGIN example.com\nwww 300 IN A 192.0.2.1\n"):
+        with pytest.raises(ValueError, match="no trailing dot"):
+            load_records(bind_file(tmp_path, text), DOMAIN)
+
+
+@pytest.mark.parametrize("name", ["notexample.com", "www.example.com.example.com."])
+def test_similar_suffix_and_explicit_doubled_names_are_still_accepted(tmp_path, name):
+    record_ = load_records(bind_file(tmp_path, f"{name} 300 IN A 192.0.2.1\n"), DOMAIN)[0]
+    assert record_.name.endswith(".example.com.")
+
+
+@pytest.mark.parametrize("value", ["v=spf1 include:_spf.example.net -all", "v=DMARC1; p=none", "token", '"first" second'])
+def test_bind_refuses_unquoted_txt(tmp_path, value):
+    with pytest.raises(ValueError, match="TXT values must be quoted"):
+        load_records(bind_file(tmp_path, f"@ 300 IN TXT {value}\n"), DOMAIN)
+
+
+def test_overlong_txt_string_explains_how_to_split_it(tmp_path):
+    with pytest.raises(ValueError, match="at most 255 bytes"):
+        load_records(bind_file(tmp_path, '@ 300 IN TXT "' + "x" * 256 + '"\n'), DOMAIN)
+    path = bind_file(tmp_path, '@ 300 IN TXT "' + "x" * 255 + '" "' + "x" * 255 + '"\n')
+    assert len(load_records(path, DOMAIN)) == 1
+
+
+ONAMAE = Path(__file__).parents[1] / "examples" / "onamae.zone"
+ONAMAE_SOA = "example.com. 86400 IN SOA 01.dnsv.jp. hostmaster.dnsv.jp. 86400 3600 900 604800 300\n"
+
+
+@pytest.mark.parametrize("format", ["auto", "bind", "onamae"])
+def test_onamae_published_layout_is_planned_without_its_authority_records(format):
+    records = load_records(ONAMAE, DOMAIN, format)
+    plan = make_plan(records, DOMAIN, existing=[])
+    assert {(item["name"], item["type"]) for item in plan["skipped"]} == {(DOMAIN, "NS"), (DOMAIN, "SOA")}
+    assert not plan["conflicts"] and len(plan["changes"]) == len(plan["desired"]) == 11
+    assert not any("dnsv.jp" in value for item in plan["desired"] for value in item["values"])
+
+
+@pytest.mark.parametrize("row", ["www 300 IN A 192.0.2.1", "www.example.com. 300 IN CNAME web.example.net", "example.com. 300 IN MX 10 mail.example.net"])
+def test_onamae_requires_absolute_names_when_selected_or_detected(tmp_path, row):
+    with pytest.raises(ValueError, match="Onamae.com zone files must use full names"):
+        load_records(bind_file(tmp_path, ONAMAE_SOA + row + "\n"), DOMAIN)
+    with pytest.raises(ValueError, match="Onamae.com zone files must use full names"):
+        load_records(bind_file(tmp_path, row + "\n"), DOMAIN, "onamae")
+    # Explicit BIND keeps standard relative-name rules.
+    assert load_records(bind_file(tmp_path, ONAMAE_SOA + row + "\n"), DOMAIN, "bind")
+
+
+def test_onamae_is_not_detected_from_a_comment_or_child_delegation(tmp_path):
+    text = "; " + ONAMAE_SOA + "www 300 IN A 192.0.2.1\nchild 300 IN NS 01.dnsv.jp.\n"
+    assert len(load_records(bind_file(tmp_path, text), DOMAIN)) == 2
 
 
 @pytest.mark.parametrize("value", ["v=spf1 -all", '"first" second', '"first"\n"second"', '"first" ; comment'])

@@ -1,8 +1,8 @@
 # DNS Move 0.1.0
 
-SiteGround → Amazon Route 53 の移行を、**入力整理・変更計画・移行先準備・レコード反映・権威DNS比較**まで進めるPython CLIです。
+SiteGround / お名前.com → Amazon Route 53 の移行を、**入力整理・変更計画・移行先準備・レコード反映・権威DNS比較**まで進めるPython CLIです。
 
-初版は個人利用のための実装です。SiteGroundの管理画面を自動操作する機能、ドメイン登録先の移管、登録先でのネームサーバー変更、DNSSEC設定変更、旧DNSの削除は含みません。SiteGroundの公式資料で公開DNS取得API／正式なゾーンエクスポート手順を確認できなかったため、取得済みBINDゾーンファイル、または管理画面から転記したCSVを入力にします。
+初版は個人利用のための実装です。移行元の管理画面を自動操作する機能、ドメイン登録先の移管、登録先でのネームサーバー変更、DNSSEC設定変更、旧DNSの削除は含みません。SiteGroundの公式資料で公開DNS取得API／正式なゾーンエクスポート手順を確認できなかったため、取得済みBINDゾーンファイル、または管理画面から転記したCSVを入力にします。お名前.comは、お名前.com Naviのゾーンエクスポートで得たテキストファイルを入力にできます。
 
 ## 最短で試す（AWS接続不要）
 
@@ -55,7 +55,39 @@ www,CNAME,3600,example.com.
 @,TXT,3600,"""v=spf1 -all"""
 ```
 
-`value` はBINDのRDATA表記です。MXは `優先度 ホスト名`、SRVは `優先度 重み ポート ホスト名`。TXTはDNSの引用符を保ったうえでCSVの引用符をエスケープします。CSVを扱える表計算ソフトで保存するか、同梱 `examples/siteground.csv` を参考にしてください。名前や参照先に末尾ドットがない場合はゾーン名を付加します。
+`value` はBINDのRDATA表記です。MXは `優先度 ホスト名`、SRVは `優先度 重み ポート ホスト名`。TXTはDNSの引用符を保ったうえでCSVの引用符をエスケープします。CSVを扱える表計算ソフトで保存するか、同梱 `examples/siteground.csv` を参考にしてください。名前や参照先に末尾ドットがない場合はゾーン名を付加します。ただし `www.example.com` のように、末尾ドットがなく既にゾーン名で終わる名前は、二重付加（`www.example.com.example.com.`）を防ぐためエラーにします。
+
+## お名前.comから入力を準備する
+
+対象は、お名前.comの「DNSレコード設定」（ネームサーバーが `01.dnsv.jp`〜`04.dnsv.jp`）を使っているドメインです。お名前.comで登録していても、ネームサーバーが別のもの（レンタルサーバーの `ns-rs1.gmoserver.jp` 等や他社DNS）なら、実際に使われているレコードはその提供元で確認してください。ファイルを取得できない場合は、上記と同じ形式のCSVへ転記します（`init-siteground` が作るひな形は移行元に依存しません）。
+
+1. お名前.com NaviのDNSレコード設定画面で、入力項目右上の「エクスポート」からテキストファイルを保存する。
+2. 管理画面の「登録済レコード」と件数・値を照合する。「状態」が無効のレコードがファイルに含まれるかは公式資料で確認できていない。移行しないものは `--exclude` で名前ごと外すか、入力ファイルのコピーから該当行を削除する。
+3. ローカルで検査する。
+
+```bash
+dns-move inspect --domain example.com --input examples/onamae.zone --out output/onamae-inspection.json
+dns-move plan --domain example.com --input examples/onamae.zone --out output/onamae-plan.json --html output/onamae-plan.html
+```
+
+`examples/onamae.zone` は、公式ヘルプが示す**インポート用の記載例**の構成に、架空のレコードを加えたものです。**実際のエクスポートファイルでの動作は未検証です。** 出力形式の詳細は公開されていないため、次の場合は推測で補正せず、エラーで停止します。
+
+| エラーになる入力 | 対応 |
+| --- | --- |
+| 名前や参照先（CNAME・MX・NS・SRV）に末尾ドットがない | 管理画面の値と照合し、完全な名前＋末尾ドットに直す |
+| TXTの値が `"` で囲まれていない | 値全体を `"` で囲む |
+| TXTの1文字列が255バイトを超える（お名前.comは510文字まで入力可能） | 同じ行で `"前半" "後半"` に分ける |
+| UTF-8以外の文字コード | 元の文字コードを確認し、`iconv` 等でUTF-8に変換する |
+
+末尾ドットを必須とする検査は、SOAが `01.dnsv.jp` 等ならば自動で有効になります。SOAがないファイルでは `--format onamae` を指定してください。`--format bind` を指定すると、通常のBINDの相対名として読みます。
+
+計画ができたら、現在のお名前.comの権威DNSと照合します。無効レコードの混入や値の読み違いは、ここで不一致として見つけられます。
+
+```bash
+dns-move verify --plan output/onamae-plan.json --server 01.dnsv.jp --server 02.dnsv.jp --server 03.dnsv.jp --server 04.dnsv.jp --out output/source-check.json --html output/source-check.html
+```
+
+URL転送などDNSレコード以外の機能は移行しません。DNSSECを利用中の場合は、ネームサーバー変更前に親側DSの扱いを別途確認してください。
 
 ## Route 53に準備して反映する
 
@@ -138,6 +170,7 @@ dns-move verify --plan output/prepared.json --target --out output/target-check.j
 - ルートNSとSOAはRoute 53が生成したものを保持。
 - ソースのDNSSEC署名用レコードはコピーせず、警告を表示。ゾーン直下のDSは拒否。
 - 初版はHTTPS/SVCBなど未対応の型をエラーにし、無視して進めない。
+- TXTはBIND・CSVとも引用符を必須とする。引用符のない値は、空白での分割や `;` 以降の欠落が起きるためエラーにする。
 - `$INCLUDE`、`$GENERATE`を許可しない。外部ファイルを参照しない。
 - 重複、同一セットのTTL差、CNAME競合、ゾーン外のレコードを拒否。
 - 子ゾーンへ委任する設定は、glue等を除き配下の権威レコードを無条件に移さない。
@@ -165,6 +198,11 @@ BIND読込はdnspythonが入力を黙って統合・省略しないよう、パ�
 
 - SiteGround DNS管理: https://www.siteground.com/kb/manage-dns-records
 - SiteGround Site Tools: https://www.siteground.com/kb/manage-dns-records-site-tools
+- お名前.com ゾーンのインポート/エクスポート: https://help.onamae.com/answer/14993
+- お名前.com ゾーンのテンプレート（エクスポートの操作）: https://www.onamae.com/guide/p/75
+- お名前.com DNSレコード設定の入力可能文字: https://help.onamae.com/answer/7894
+- お名前.com 各レコードの意味: https://help.onamae.com/answer/7883
+- お名前.com ネームサーバー別の設定方法: https://help.onamae.com/answer/14353
 - AWS DNS移行: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/migrate-dns-domain-in-use.html
 - AWS ChangeResourceRecordSets: https://docs.aws.amazon.com/Route53/latest/APIReference/API_ChangeResourceRecordSets.html
 - AWS制限: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/DNSLimitations.html
