@@ -191,13 +191,13 @@ def _delegation_referral(
     """Return the NS set of a referral for exactly this child delegation.
 
     A parent-side server serves delegation NS data in the authority section
-    without AA (RFC 1034 section 4.3.2).  RA marks a recursive resolver, whose
-    cached referral says nothing about the supplied authority's own data.
+    without AA (RFC 1034 section 4.3.2).  The caller decides whether the server
+    can be trusted to have answered from its own zone data.
     """
     if (
         record.type != "NS"
         or response.rcode() != dns.rcode.NOERROR
-        or response.flags & (dns.flags.AA | dns.flags.RA)
+        or response.flags & dns.flags.AA
         or response.answer
     ):
         return []
@@ -262,6 +262,14 @@ def _verify_at_address(
             row["details"] = f"DNS query returned {row['response_code']}; the record set could not be checked"
             return row
         referral = _delegation_referral(record, response)
+        if referral and response.flags & dns.flags.RA:
+            # RA does not prove the data is cached, but it cannot be ruled out.
+            row["details"] = (
+                "Delegation referral came from a server that also offers recursion (RA flag), "
+                "so cached data cannot be ruled out; query an authoritative-only server or "
+                "check this delegation on the server itself"
+            )
+            return row
         if not row["authoritative"] and not referral:
             row["details"] = (
                 "DNS response is not authoritative (AA flag absent) and is not a "

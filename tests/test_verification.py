@@ -533,16 +533,23 @@ def test_child_ns_referral_ttl_follows_strict_ttl(monkeypatch, strict, status):
     [
         (child_ns(name="example.test."), {}),
         (child_ns(name="test."), {}),
-        (child_ns(), {"flags": dns.flags.RA}),
         (child_ns(), {"rcode": dns.rcode.SERVFAIL}),
         (child_ns(), {"answers": (child_ns(),)}),
     ],
-    ids=["other-owner", "upward", "recursive", "servfail", "non-authoritative-answer"],
+    ids=["other-owner", "upward", "servfail", "non-authoritative-answer"],
 )
 def test_other_non_authoritative_ns_responses_stay_incomplete(monkeypatch, authority, options):
     referral_transport(monkeypatch, authority, **options)
     report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
     assert report["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("values", [CHILD_NS, ("old1.example.net.",)])
+def test_referral_from_a_server_offering_recursion_is_incomplete_and_explained(monkeypatch, values):
+    referral_transport(monkeypatch, child_ns(values=values), flags=dns.flags.RA)
+    report = verify_records([record(name=CHILD, rdtype="NS", values=CHILD_NS)], ["198.51.100.53"])
+    assert report["status"] == "INCOMPLETE"
+    assert "offers recursion (RA flag)" in report["results"][0]["details"]
 
 
 @pytest.mark.parametrize("rdtype,value", [("A", "192.0.2.10"), ("TXT", '"text"')])
