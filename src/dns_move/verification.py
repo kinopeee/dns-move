@@ -24,15 +24,16 @@ import dns.rdatatype
 import dns.resolver
 import dns.rrset
 
-from .model import RecordSet, canonical_value, _require_ascii_name
+from .model import RecordSet, canonical_value, normalize_domain, _require_ascii_name
 
 
 _SCOPE = (
-    "Only the supplied owner names and record types were checked, directly at "
+    "The supplied owner names and record types were checked directly at "
     "the listed authority IPs. PASS does not establish zone completeness, public "
     "nameserver delegation, DNSSEC validity, recursive-cache convergence, or "
     "wildcard expansion. CNAME targets were not followed. A child NS record set "
-    "is compared with the delegation referral returned by the supplied server; "
+    "is compared with a referral only after an authoritative SOA answer for "
+    "the supplied parent zone from the same IP; "
     "the child zone's own nameservers were not queried."
 )
 
@@ -199,6 +200,8 @@ def _delegation_referral(
         or response.rcode() != dns.rcode.NOERROR
         or response.flags & dns.flags.AA
         or response.answer
+        # NODATA can include both SOA and NS (RFC 2308 section 2.2).
+        or any(rrset.rdtype == dns.rdatatype.SOA for rrset in response.authority)
     ):
         return []
     owner = dns.name.from_text(record.name)
@@ -212,6 +215,56 @@ def _delegation_referral(
     ]
 
 
+def _query_direct(
+    name: str, rdtype: str, address: str, timeout: float, metadata: dict[str, Any]
+) -> dns.message.Message:
+    metadata["transport"] = "udp"
+    query = dns.message.make_query(name, rdtype, dns.rdataclass.IN)
+    query.flags &= ~dns.flags.RD
+    try:
+        response = dns.query.udp(
+            query, address, timeout=timeout, ignore_unexpected=False, raise_on_truncation=True
+        )
+    except dns.message.Truncated:
+        pass
+    else:
+        _check_response(query, response)
+        if not response.flags & dns.flags.TC:
+            return response
+
+    metadata["udp_truncated"] = True
+    metadata["transport"] = "tcp"
+    response = dns.query.tcp(query, address, timeout=timeout)
+    _check_response(query, response)
+    return response
+
+
+def _check_parent_soa(
+    record: RecordSet, zone: str | None, address: str, timeout: float
+) -> None:
+    if zone is None:
+        raise ValueError("A parent zone is required to verify a delegation referral")
+    parent = dns.name.from_text(zone)
+    owner = dns.name.from_text(record.name)
+    if owner == parent or not owner.is_subdomain(parent):
+        raise ValueError(f"{record.name} is not a child of {zone}")
+
+    response = _query_direct(zone, "SOA", address, timeout, {})
+    if (
+        response.flags & dns.flags.TC
+        or response.rcode() != dns.rcode.NOERROR
+        or not response.flags & dns.flags.AA
+        or not any(
+            rrset.name == parent
+            and rrset.rdclass == dns.rdataclass.IN
+            and rrset.rdtype == dns.rdatatype.SOA
+            and len(rrset)
+            for rrset in response.answer
+        )
+    ):
+        raise ValueError(f"No complete authoritative SOA answer for {zone}")
+
+
 def _verify_at_address(
     record: RecordSet,
     expected_keys: dict[str | bytes, str],
@@ -219,37 +272,12 @@ def _verify_at_address(
     address: str,
     timeout: float,
     strict_ttl: bool,
+    zone: str | None,
 ) -> dict[str, Any]:
     row = _base_row(record, server, address)
     row["stage"] = "query"
-    row["transport"] = "udp"
-    query = dns.message.make_query(record.name, record.type, dns.rdataclass.IN)
-    query.flags &= ~dns.flags.RD
     try:
-        try:
-            response = dns.query.udp(
-                query,
-                address,
-                timeout=timeout,
-                ignore_unexpected=False,
-                raise_on_truncation=True,
-            )
-        except dns.message.Truncated:
-            # A TC response may be only partly parseable.  Retry the identical
-            # question over TCP, then validate that complete response below.
-            row["udp_truncated"] = True
-            row["transport"] = "tcp"
-            response = dns.query.tcp(query, address, timeout=timeout)
-        else:
-            _check_response(query, response)
-            # Also accept transports that return a TC message instead of
-            # raising Truncated (useful for offline transport implementations).
-            if response.flags & dns.flags.TC:
-                row["udp_truncated"] = True
-                row["transport"] = "tcp"
-                response = dns.query.tcp(query, address, timeout=timeout)
-
-        _check_response(query, response)
+        response = _query_direct(record.name, record.type, address, timeout, row)
         row["timestamp_utc"] = _utc_now()
         row["response_code"] = dns.rcode.to_text(response.rcode())
         row["authoritative"] = bool(response.flags & dns.flags.AA)
@@ -270,6 +298,14 @@ def _verify_at_address(
                 "check this delegation on the server itself"
             )
             return row
+        if referral:
+            # A server can return cached delegations even with RA clear.
+            try:
+                _check_parent_soa(record, zone, address, timeout)
+            except (dns.exception.DNSException, OSError, EOFError, UnicodeError, ValueError) as exc:
+                row["details"] = f"Parent SOA check failed: {_exception_text(exc)}"
+                row["error_type"] = type(exc).__name__
+                return row
         if not row["authoritative"] and not referral:
             row["details"] = (
                 "DNS response is not authoritative (AA flag absent) and is not a "
@@ -367,6 +403,8 @@ def verify_records(
     servers: list[str],
     timeout: float = 3.0,
     strict_ttl: bool = False,
+    *,
+    zone: str | None = None,
 ) -> dict[str, Any]:
     """Check expected record sets directly against every supplied authority IP.
 
@@ -377,7 +415,8 @@ def verify_records(
 
     Any concrete mismatch makes the report FAIL.  Otherwise any failed or
     non-authoritative check makes it INCOMPLETE, except that a child NS record
-    set is compared with the delegation referral for that exact name.  PASS
+    set may match a referral after verifying authority for the supplied zone.
+    Without an explicit zone, referrals remain INCOMPLETE.  PASS
     means all input-scoped checks succeeded.  ``timeout`` applies to each
     resolution or transport attempt, not to the overall report, and TTL
     differences warn unless ``strict_ttl`` is enabled.  This function makes no AWS or DNS writes.
@@ -397,6 +436,9 @@ def verify_records(
         raise ValueError("Each authoritative server must be a nonempty hostname or IP literal")
     for server in servers:
         _require_ascii_name(server.strip())
+
+    if zone is not None:
+        zone = normalize_domain(zone)
 
     expected = []
     for record in records:
@@ -430,7 +472,7 @@ def verify_records(
             for record, expected_keys in zip(records, expected):
                 results.append(
                     _verify_at_address(
-                        record, expected_keys, server, address, float(timeout), strict_ttl
+                        record, expected_keys, server, address, float(timeout), strict_ttl, zone
                     )
                 )
 
