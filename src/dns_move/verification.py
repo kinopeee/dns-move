@@ -22,6 +22,7 @@ import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+import dns.rrset
 
 from .model import RecordSet, canonical_value, _require_ascii_name
 
@@ -30,8 +31,9 @@ _SCOPE = (
     "Only the supplied owner names and record types were checked, directly at "
     "the listed authority IPs. PASS does not establish zone completeness, public "
     "nameserver delegation, DNSSEC validity, recursive-cache convergence, or "
-    "wildcard expansion. CNAME targets were not followed. A delegation referral "
-    "without the AA flag is INCOMPLETE, not a verified parent-side delegation."
+    "wildcard expansion. CNAME targets were not followed. A child NS record set "
+    "is compared with the delegation referral returned by the supplied server; "
+    "the child zone's own nameservers were not queried."
 )
 
 
@@ -183,6 +185,33 @@ def _check_response(query: dns.message.Message, response: dns.message.Message) -
         raise ValueError("DNS response does not match the query ID, opcode, and question")
 
 
+def _delegation_referral(
+    record: RecordSet, response: dns.message.Message
+) -> list[dns.rrset.RRset]:
+    """Return the NS set of a referral for exactly this child delegation.
+
+    A parent-side server serves delegation NS data in the authority section
+    without AA (RFC 1034 section 4.3.2).  RA marks a recursive resolver, whose
+    cached referral says nothing about the supplied authority's own data.
+    """
+    if (
+        record.type != "NS"
+        or response.rcode() != dns.rcode.NOERROR
+        or response.flags & (dns.flags.AA | dns.flags.RA)
+        or response.answer
+    ):
+        return []
+    owner = dns.name.from_text(record.name)
+    return [
+        rrset
+        for rrset in response.authority
+        if rrset.name == owner
+        and rrset.rdclass == dns.rdataclass.IN
+        and rrset.rdtype == dns.rdatatype.NS
+        and len(rrset)
+    ]
+
+
 def _verify_at_address(
     record: RecordSet,
     expected_keys: dict[str | bytes, str],
@@ -232,10 +261,11 @@ def _verify_at_address(
         if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
             row["details"] = f"DNS query returned {row['response_code']}; the record set could not be checked"
             return row
-        if not row["authoritative"]:
+        referral = _delegation_referral(record, response)
+        if not row["authoritative"] and not referral:
             row["details"] = (
-                "DNS response is not authoritative (AA flag absent); a cached answer or "
-                "delegation referral cannot establish a match"
+                "DNS response is not authoritative (AA flag absent) and is not a "
+                "delegation referral for this NS record set; it cannot establish a match"
             )
             return row
 
@@ -262,7 +292,9 @@ def _verify_at_address(
             )
             return row
 
-        matching = [rrset for rrset in owner_answers if rrset.rdtype == rdtype]
+        matching = referral or [rrset for rrset in owner_answers if rrset.rdtype == rdtype]
+        source = "Delegation referral" if referral else "Authoritative"
+        row["delegation_referral"] = bool(referral)
         if not matching or not any(len(rrset) for rrset in matching):
             row["status"] = "mismatched"
             row["details"] = (
@@ -303,15 +335,15 @@ def _verify_at_address(
 
         if expected_keys.keys() != observed_keys.keys():
             row["status"] = "mismatched"
-            row["details"] = "Authoritative RDATA differs from the supplied record set"
+            row["details"] = f"{source} RDATA differs from the supplied record set"
             if ttl_detail:
                 row["details"] += f". {ttl_detail}"
         elif strict_ttl and not row["ttl_match"]:
             row["status"] = "mismatched"
-            row["details"] = f"Authoritative RDATA matches. {ttl_detail} (strict TTL checking enabled)"
+            row["details"] = f"{source} RDATA matches. {ttl_detail} (strict TTL checking enabled)"
         else:
             row["status"] = "matched"
-            row["details"] = "Authoritative record data matches"
+            row["details"] = f"{source} record data matches"
             if ttl_detail:
                 row["details"] += f". Warning: {ttl_detail}"
         return row
@@ -336,10 +368,11 @@ def verify_records(
     Missing A or AAAA data by itself is normal; DNS failures are not.
 
     Any concrete mismatch makes the report FAIL.  Otherwise any failed or
-    non-authoritative check makes it INCOMPLETE.  PASS means all input-scoped
-    checks succeeded.  ``timeout`` applies to each resolution or transport
-    attempt, not to the overall report, and TTL differences warn unless
-    ``strict_ttl`` is enabled.  This function makes no AWS or DNS writes.
+    non-authoritative check makes it INCOMPLETE, except that a child NS record
+    set is compared with the delegation referral for that exact name.  PASS
+    means all input-scoped checks succeeded.  ``timeout`` applies to each
+    resolution or transport attempt, not to the overall report, and TTL
+    differences warn unless ``strict_ttl`` is enabled.  This function makes no AWS or DNS writes.
     """
     if not records:
         raise ValueError("At least one expected record set is required for verification")
